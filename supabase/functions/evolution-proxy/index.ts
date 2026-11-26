@@ -2045,12 +2045,13 @@ async function actionLinkConversationPhone(
 // TEMP: dump findChats structure to inspect lastMessage fields.
 async function actionDebugChats(
   supabase: Supabase,
-  body: { instance_id?: string; limit?: number },
+  body: { instance_id?: string; limit?: number; chatBody?: Record<string, unknown> },
 ): Promise<Response> {
   const instance_name = await getInstanceName(supabase, body.instance_id ?? "");
-  const { res, data } = await callEvolution(`/chat/findChats/${instance_name}`, { method: "POST", body: {} });
+  const { res, data } = await callEvolution(`/chat/findChats/${instance_name}`, { method: "POST", body: body.chatBody ?? {} });
   if (!res.ok) return jsonResponse(500, { error: "findChats failed" });
-  const list = Array.isArray(data) ? data : [];
+  const raw = Array.isArray(data) ? data : (data?.chats ?? data?.data ?? []);
+  const list = Array.isArray(raw) ? raw : [];
   const sample = list.slice(0, body.limit ?? 5).map((c: any) => ({
     remoteJid: c.remoteJid,
     pushName: c.pushName,
