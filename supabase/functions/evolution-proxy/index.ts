@@ -1134,6 +1134,7 @@ async function actionSyncContacts(
   body: { instance_id?: string },
 ): Promise<Response> {
   const instance_name = await getInstanceName(supabase, body.instance_id ?? "");
+  const workspace_id = await getInstanceWorkspaceId(supabase, body.instance_id ?? "");
 
   let contacts: Array<{ id?: string; number?: string; remoteJid?: string; pushName?: string; isGroup?: boolean }> = [];
   const attempts: Array<() => Promise<{ res: Response; data: any; text: string }>> = [
@@ -1159,8 +1160,11 @@ async function actionSyncContacts(
 
   // Bulk upsert (idempotent, fast). Phone-based rows key on `phone`; LID rows
   // key on `lid` — never store the LID in the phone column.
-  const phoneRowsMap = new Map<string, { phone: string; push_name?: string | null; jid?: string | null }>();
-  const lidRowsMap = new Map<string, { lid: string; phone?: string | null; push_name?: string | null; jid?: string | null }>();
+  // Multi-tenant: a unique é (workspace_id, phone) — upsert só-phone falhava
+  // com "no unique constraint matching ON CONFLICT". Anexa o workspace da
+  // instância e usa onConflict composto.
+  const phoneRowsMap = new Map<string, { phone: string; push_name?: string | null; jid?: string | null; workspace_id?: string | null }>();
+  const lidRowsMap = new Map<string, { lid: string; phone?: string | null; push_name?: string | null; jid?: string | null; workspace_id?: string | null }>();
   let withPhone = 0;
   let withLid = 0;
   for (const c of contacts) {
@@ -1174,6 +1178,7 @@ async function actionSyncContacts(
           phone: key,
           ...(c.pushName ? { push_name: c.pushName } : {}),
           jid: jid || null,
+          ...(workspace_id ? { workspace_id } : {}),
         });
       }
     } else {
@@ -1188,6 +1193,7 @@ async function actionSyncContacts(
           ...(phone ? { phone } : {}),
           ...(c.pushName ? { push_name: c.pushName } : {}),
           jid: jid || null,
+          ...(workspace_id ? { workspace_id } : {}),
         });
       }
     }
@@ -1198,7 +1204,7 @@ async function actionSyncContacts(
   const phoneRows = [...phoneRowsMap.values()];
   for (let i = 0; i < phoneRows.length; i += CHUNK) {
     const chunk = phoneRows.slice(i, i + CHUNK);
-    const { error } = await supabase.from("contacts").upsert(chunk, { onConflict: "phone" });
+    const { error } = await supabase.from("contacts").upsert(chunk, { onConflict: "workspace_id,phone" });
     if (error) {
       console.error("syncContacts phone upsert failed", error.message);
       return jsonResponse(500, { error: `falha ao gravar contatos: ${error.message}` });
@@ -1387,18 +1393,22 @@ function resolveKeyIdentity(
 // restarting (each invocation is capped by the platform's ~150s timeout).
 async function actionSyncMessages(
   supabase: Supabase,
-  body: { instance_id?: string; max_pages?: number },
+  body: { instance_id?: string; max_pages?: number; remote_jid?: string; full?: boolean },
 ): Promise<Response> {
   const instance_name = await getInstanceName(supabase, body.instance_id ?? "");
   const instance_id = body.instance_id ?? "";
-  const CUTOFF = Date.now() - 60 * 24 * 60 * 60 * 1000;
+  const workspace_id = await getInstanceWorkspaceId(supabase, body.instance_id ?? "");
+  // Sync total (full=true) ignora o corte de 60 dias — usado para igualar o
+  // CRM ao Evolution Manager (1668 chats / 2595 msgs na 5199).
+  const CUTOFF = body.full ? 0 : Date.now() - 60 * 24 * 60 * 60 * 1000;
 
   const { data: inst } = await supabase
     .from("whatsapp_instances")
     .select("sync_page")
     .eq("id", instance_id)
     .single();
-  let page = (inst?.sync_page ?? 0) + 1;
+  // Sync por conversa sempre começa da página 1 e não move o cursor global.
+  let page = body.remote_jid ? 1 : (inst?.sync_page ?? 0) + 1;
   // 10 páginas (≈500 mensagens) por rodada: cada mensagem passa por upsert de
   // contato/conversa/mensagem e pode baixar mídia. Com 40 páginas a rodada
   // estourava o wall-clock de 150s do runtime da Edge Function e o sync
@@ -1415,7 +1425,10 @@ async function actionSyncMessages(
   while (!done && page < pageCap) {
     const { res, data, text } = await callEvolution(`/chat/findMessages/${instance_name}`, {
       method: "POST",
-      body: { page },
+      // Escopo por conversa (sync-chat): quando remote_jid vem, busca só
+      // aquele chat — backfill das conversas ativas que o sync global não
+      // alcançou (paginação global + newsletters enterravam o recente).
+      body: body.remote_jid ? { page, remoteJid: body.remote_jid } : { page },
     });
     if (!res.ok) {
       return jsonResponse(res.status, { error: `findMessages falhou (página ${page}): ${text.slice(0, 300)}` });
@@ -1428,22 +1441,31 @@ async function actionSyncMessages(
     }
 
     // Per-page bulk import: contacts, conversations, messages.
-    const phoneContactMap = new Map<string, { phone: string; push_name?: string | null; jid?: string | null }>();
-    const lidContactMap = new Map<string, { lid: string; phone?: string | null; push_name?: string | null; jid?: string | null }>();
+    const phoneContactMap = new Map<string, { phone: string; push_name?: string | null; jid?: string | null; workspace_id?: string | null }>();
+    const lidContactMap = new Map<string, { lid: string; phone?: string | null; push_name?: string | null; jid?: string | null; workspace_id?: string | null }>();
     const pageRecords: any[] = [];
     // Diagnóstico temporário (migration 025): LIDs sem phone resolvido nos
     // últimos 7 dias, para ver o key bruto que a Evolution retorna.
     const diagRows: Array<Record<string, unknown>> = [];
 
     let pageAllOld = true;
+    let pageHasUsable = false;
     for (const rec of records) {
       const jid = rec?.key?.remoteJid ?? "";
       const { phone, lid } = resolveKeyIdentity(rec.key ?? {}, rec ?? {});
       const key = phone ?? lid;
-      if (!key) continue;
       const ts = rec.messageTimestamp ? Number(rec.messageTimestamp) : null;
-      if (ts && ts * 1000 < CUTOFF) continue; // keep only last 60 days
+      const isOld = ts != null && ts * 1000 < CUTOFF;
+      if (!key) {
+        // Registros sem identidade (newsletter, status, grupos) não contam
+        // para o corte de 60 dias — senão uma página cheia deles encerrava o
+        // sync prematuramente (bug visto na 5199: parava na página 4 de 52).
+        if (!isOld) pageAllOld = false;
+        continue;
+      }
+      if (isOld) continue; // keep only last 60 days
       pageAllOld = false;
+      pageHasUsable = true;
       const pushName = rec.pushName && !rec?.key?.fromMe ? String(rec.pushName) : undefined;
       if (lid) {
         // Diagnóstico: registra LID sem phone (janela de 7 dias).
@@ -1464,11 +1486,12 @@ async function actionSyncMessages(
             ...(phone ? { phone } : {}),
             ...(pushName ? { push_name: pushName } : {}),
             jid: jid || null,
+            ...(workspace_id ? { workspace_id } : {}),
           });
         }
       } else if (phone) {
         if (!phoneContactMap.has(phone)) {
-          phoneContactMap.set(phone, { phone, ...(pushName ? { push_name: pushName } : {}), jid: jid || null });
+          phoneContactMap.set(phone, { phone, ...(pushName ? { push_name: pushName } : {}), jid: jid || null, ...(workspace_id ? { workspace_id } : {}) });
         }
       }
       pageRecords.push(rec);
@@ -1486,7 +1509,7 @@ async function actionSyncMessages(
       const chunk = phoneContactRows.slice(i, i + 500);
       const { error } = await supabase
         .from("contacts")
-        .upsert(chunk, { onConflict: "phone" });
+        .upsert(chunk, { onConflict: "workspace_id,phone" });
       if (error) return jsonResponse(500, { error: `contacts upsert: ${error.message}` });
     }
     for (let i = 0; i < lidContactRows.length; i += 500) {
@@ -1552,7 +1575,7 @@ async function actionSyncMessages(
     //
     // Agora: o upsert cria as novas (contando quantas foram realmente
     // criadas) e um SELECT traz o id de todas — antigas e novas.
-    const convRows = [...contactIds.entries()].map(([, contactId]) => ({ contact_id: contactId, instance_id }));
+    const convRows = [...contactIds.entries()].map(([, contactId]) => ({ contact_id: contactId, instance_id, ...(workspace_id ? { workspace_id } : {}) }));
     const convByKey = new Map<string, string>();
     const idByContact = new Map<string, string>();
     for (const [key, contactId] of contactIds) idByContact.set(contactId, key);
@@ -1607,6 +1630,7 @@ async function actionSyncMessages(
         media_url: null,
         status: "sent",
         sent_at: ts ? new Date(ts * 1000).toISOString() : new Date().toISOString(),
+        ...(workspace_id ? { workspace_id } : {}),
       };
       // Mark media messages for download
       if (["image", "audio", "video", "document", "sticker"].includes(type)) {
@@ -1668,11 +1692,14 @@ async function actionSyncMessages(
     }
 
     // Persist progress so a later invocation resumes here.
-    await supabase.from("whatsapp_instances").update({ sync_page: page }).eq("id", instance_id);
+    // Sync por conversa não move o cursor global.
+    if (!body.remote_jid) {
+      await supabase.from("whatsapp_instances").update({ sync_page: page }).eq("id", instance_id);
+    }
     page += 1;
   }
 
-  if (done) {
+  if (done && !body.remote_jid) {
     await supabase.from("whatsapp_instances").update({ sync_page: Math.max(page, pages) }).eq("id", instance_id);
   }
 

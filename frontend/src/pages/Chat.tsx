@@ -907,7 +907,10 @@ export default function ChatPage() {
         a.sent_at === b.sent_at ? a.id.localeCompare(b.id) : a.sent_at.localeCompare(b.sent_at),
       )
     })
-    setHasMoreOlder((prevHasMore) => rows.length === MESSAGE_PAGE_SIZE || prevHasMore)
+    // Tem mais antigas só se a página veio cheia. Sem o `|| prevHasMore`:
+    // antes o botão grudava em `true` para sempre depois da primeira vez
+    // (ex.: conversa com 200+ msgs) e sugeria histórico onde não havia.
+    setHasMoreOlder(rows.length === MESSAGE_PAGE_SIZE)
   }, [])
 
   // Load messages for the selected conversation and mark it read.
