@@ -2084,7 +2084,7 @@ async function actionDebugFindMessages(
         const hay = JSON.stringify(r?.key ?? {});
         if (hay.includes(body.needle)) {
           matchedPages.push(p);
-          if (!firstMatch) firstMatch = { page: p, remoteJid: r?.key?.remoteJid, remoteJidAlt: r?.key?.remoteJidAlt, senderPn: r?.key?.senderPn, ts: r?.messageTimestamp, fromMe: r?.key?.fromMe };
+          if (!firstMatch) firstMatch = { page: p, remoteJid: r?.key?.remoteJid, remoteJidAlt: r?.key?.remoteJidAlt, senderPn: r?.key?.senderPn, ts: r?.messageTimestamp, fromMe: r?.key?.fromMe, pushName: r?.pushName ?? null };
           break;
         }
       }
