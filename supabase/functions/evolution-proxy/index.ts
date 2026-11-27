@@ -2043,6 +2043,21 @@ async function actionLinkConversationPhone(
 }
 
 // TEMP: dump findChats structure to inspect lastMessage fields.
+async function actionDebugContactSample(
+  supabase: Supabase,
+  body: { instance_id?: string; needle?: string },
+): Promise<Response> {
+  const instance_name = await getInstanceName(supabase, body.instance_id ?? "");
+  const { res, data } = await callEvolution(`/chat/findContacts/${instance_name}`, { method: "POST", body: {} });
+  if (!res.ok) return jsonResponse(500, { error: "findContacts failed" });
+  const list = Array.isArray(data) ? data : (data?.contacts ?? data?.data ?? []);
+  const needle = (body.needle ?? "").replace(/\D/g, "")
+  const out = (Array.isArray(list) ? list : [])
+    .filter((c: any) => !needle || JSON.stringify(c).replace(/\D/g, "").includes(needle))
+    .slice(0, 5);
+  return jsonResponse(200, { total: Array.isArray(list) ? list.length : -1, sample: out });
+}
+
 async function actionDebugChats(
   supabase: Supabase,
   body: { instance_id?: string; limit?: number; chatBody?: Record<string, unknown> },
@@ -2186,6 +2201,7 @@ const ADMIN_ACTIONS = new Set([
   "link-conversation-phone",
   "debug-chats",
   "debug-find-messages",
+  "debug-contact-sample",
 ]);
 
 Deno.serve(async (req) => {
@@ -2280,6 +2296,10 @@ Deno.serve(async (req) => {
       case "debug-find-messages": {
         await requireAdmin(user);
         return await actionDebugFindMessages(supabase, body);
+      }
+      case "debug-contact-sample": {
+        await requireAdmin(user);
+        return await actionDebugContactSample(supabase, body);
       }
       default:
         return jsonResponse(400, { error: "unknown action" });
