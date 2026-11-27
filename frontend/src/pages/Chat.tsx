@@ -1093,6 +1093,15 @@ export default function ChatPage() {
     }
   }, [loadConversations])
 
+  // Fallback da lista: previews e badges também dependem do realtime. Poll leve
+  // (15s, só com a aba visível) para o inbox nunca ficar congelado.
+  useEffect(() => {
+    const iv = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadConversations()
+    }, 15000)
+    return () => window.clearInterval(iv)
+  }, [loadConversations])
+
   // Aviso de inbound em qualquer conversa (inclusive a aberta na tela):
   // alerta sonoro/vibração a cada mensagem recebida.
   const pendingAlertRef = useRef(0)
@@ -1220,6 +1229,19 @@ export default function ChatPage() {
       supabase.removeChannel(channel)
     }
   }, [selectedId, markRead])
+
+  // Fallback de mensagens: o realtime é o caminho principal, mas não é garantido
+  // (WebSocket bloqueado em app desktop, rede instável, aba em background, PWA
+  // com service worker antigo). Sem isto a conversa aberta ficava "travada" até
+  // recarregar a página. refreshMessages faz MERGE, então é idempotente e não
+  // perde as páginas antigas já carregadas.
+  useEffect(() => {
+    if (!selectedId) return
+    const iv = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshMessages(selectedId)
+    }, 5000)
+    return () => window.clearInterval(iv)
+  }, [selectedId, refreshMessages])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
